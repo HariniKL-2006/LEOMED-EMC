@@ -667,8 +667,7 @@ void batteryMonitorTask(void* pv) {
 // Mute button + beeping buzzer (tone, BEEP_MS on / BEEP_MS off)
 void buzzerAndMuteTask(void* pv) {
   int lastButtonState = HIGH;
-  bool alarmWas = false, beepOn = false;
-  uint32_t t0 = 0;
+  bool toneOn = false;
 
   for (;;) {
     int cur = digitalRead(MUTE_PIN);
@@ -679,20 +678,12 @@ void buzzerAndMuteTask(void* pv) {
     lastButtonState = cur;
 
     bool alarm = (buzzeron == 1 && !buzzerSilenced);
-    if (alarm && !alarmWas) {
-      tone(BUZZER_PIN, BUZZER_FREQ); beepOn = true; t0 = millis();
-    } else if (alarm && millis() - t0 >= BEEP_MS) {
-      beepOn = !beepOn; t0 = millis();
-      if (beepOn) tone(BUZZER_PIN, BUZZER_FREQ); else noTone(BUZZER_PIN);
-    } else if (!alarm && alarmWas) {
-      noTone(BUZZER_PIN); beepOn = false;
-    }
-    alarmWas = alarm;
+    if (alarm && !toneOn)       { tone(BUZZER_PIN, BUZZER_FREQ); toneOn = true; }
+    else if (!alarm && toneOn)  { noTone(BUZZER_PIN);            toneOn = false; }
 
     vTaskDelay(pdMS_TO_TICKS(50));
   }
 }
-
 // =====================================================================
 //  11. NEXTION CALLBACKS
 // =====================================================================
