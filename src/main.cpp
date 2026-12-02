@@ -803,39 +803,71 @@ void sendNextionCommand(const char* cmd) {
 
 // =====================================================================
 //  13. BATTERY (R1 = 30k, R2 = 10k -> divider ratio 4.0)
+//      0-100 % in 1 % steps: trimmed-mean ADC -> EMA filter -> % -> hysteresis/slew
 // =====================================================================
+const float BATT_EMPTY_V   = 9.5f;     // voltage shown as 0 %
+const float BATT_FULL_V    = 11.9f;    // voltage shown as 100 %
+const float BATT_EMA_ALPHA = 0.15f;    // 0.05 = very smooth/slow ... 0.5 = fast/jittery
+const float BATT_HYST_PCT  = 1.5f;     // shown % only changes once the real % is this far away
+#define BATT_SAMPLES       32          // ADC samples per reading
+#define BATT_TRIM          4           // lowest/highest samples thrown away
+#define BATT_UPDATE_MS     200         // reading interval
+#define BATT_SETTLE_MS     500         // wait after a pump stops (battery voltage recovers)
+
 int getBatteryLevel() {
   static int cachedLevel = -1;
-  static unsigned long lastSampleTime = 0;
-  if (motorRunning) return cachedLevel;           // ADC reading is noisy while the motor runs
-  if (millis() - lastSampleTime >= 1000 || cachedLevel == -1) {
-    int level = computeBatteryLevel();
-    if (level != -1) { cachedLevel = level; lastSampleTime = millis(); }
+  static unsigned long lastSampleTime = 0, lastLoadTime = 0;
+
+  // Pumps load the battery and sag its voltage: hold the last value while they run
+  if (effort > 0 || digitalRead(FLUID_PIN) == HIGH) lastLoadTime = millis();
+  if (cachedLevel != -1 && millis() - lastLoadTime < BATT_SETTLE_MS) return cachedLevel;
+
+  if (cachedLevel == -1 || millis() - lastSampleTime >= BATT_UPDATE_MS) {
+    lastSampleTime = millis();
+    cachedLevel = computeBatteryLevel();
   }
   return cachedLevel;
 }
 
 int computeBatteryLevel() {
-  uint32_t totalADC = 0;
-  for (int i = 0; i < 50; i++) { totalADC += analogRead(BATT_ADC_PIN); delayMicroseconds(100); }
-  int avgADC = totalADC / 50;
+  // --- 1. Sample the ADC, sort, drop the extremes, average the middle ---
+  uint16_t s[BATT_SAMPLES];
+  for (int i = 0; i < BATT_SAMPLES; i++) { s[i] = analogRead(BATT_ADC_PIN); delayMicroseconds(100); }
+  for (int i = 1; i < BATT_SAMPLES; i++) {                      // insertion sort
+    uint16_t k = s[i]; int j = i - 1;
+    while (j >= 0 && s[j] > k) { s[j + 1] = s[j]; j--; }
+    s[j + 1] = k;
+  }
+  uint32_t sum = 0;
+  for (int i = BATT_TRIM; i < BATT_SAMPLES - BATT_TRIM; i++) sum += s[i];
+  float avgADC = sum / (float)(BATT_SAMPLES - 2 * BATT_TRIM);
 
+  // --- 2. ADC -> battery voltage ---
   float pinVoltage = (avgADC / ADC_RESOLUTION) * ADC_REF_VOLTAGE;
   float batteryVoltage = pinVoltage * ((R1 + R2) / R2) - BATT_CAL_OFFSET;
   batteryVoltage = constrain(batteryVoltage, 0.0f, 12.6f);
 
+  // --- 3. Exponential moving average ---
   static bool firstRun = true;
   static float filtered = 0;
   if (firstRun) { filtered = batteryVoltage; firstRun = false; }
-  else filtered = 0.9f * filtered + 0.1f * batteryVoltage;
+  else filtered += BATT_EMA_ALPHA * (batteryVoltage - filtered);
 
-  static int lastLevel = -1;
-  float v = filtered;
-  if (lastLevel == -1) lastLevel = (v >= 11.0) ? 100 : (v >= 9.5) ? 50 : 0;
+  // --- 4. Voltage -> percent (linear between empty and full) ---
+  float pct = (filtered - BATT_EMPTY_V) * 100.0f / (BATT_FULL_V - BATT_EMPTY_V);
+  pct = constrain(pct, 0.0f, 100.0f);
 
-  if      (lastLevel == 100 && v < 10.3) lastLevel = 50;
-  else if (lastLevel == 50  && v < 9.3)  lastLevel = 0;
-  else if (lastLevel == 0   && v > 9.7)  lastLevel = 50;
-  else if (lastLevel == 50  && v > 11.2) lastLevel = 100;
-  return lastLevel;
+  // --- 5. Hysteresis + slew: shown value only moves when the real value has really moved ---
+  static int shown = -1;
+  if (shown == -1) {
+    shown = (int)(pct + 0.5f);
+  } else {
+    float diff = pct - shown;
+    if (fabsf(diff) >= BATT_HYST_PCT) {
+      int step = max(1, (int)(fabsf(diff) / 5.0f));             // bigger gap -> faster catch-up
+      shown += (diff > 0) ? step : -step;
+    }
+  }
+  shown = constrain(shown, 0, 100);
+  return shown;
 }
